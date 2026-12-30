@@ -4,7 +4,7 @@
 
 from enum import StrEnum
 
-from pydantic import AwareDatetime, BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field, field_validator
 
 
 class DividendCashAction(StrEnum):
@@ -192,6 +192,10 @@ class Type2(StrEnum):
     DEPOSIT = "DEPOSIT"
     FEE = "FEE"
     TRANSFER = "TRANSFER"
+    # Added by the live API after the spec shipped (not in assets/api.yaml):
+    INTEREST_ON_FREE_CASH = "INTEREST_ON_FREE_CASH"
+    LENDING_INTEREST = "LENDING_INTEREST"
+    SPENDING_CASHBACK = "SPENDING_CASHBACK"
 
 
 class HistoryTransactionItem(BaseModel):
@@ -201,7 +205,21 @@ class HistoryTransactionItem(BaseModel):
     currency: str | None = Field(None, description="Currency of the transaction")
     dateTime: AwareDatetime | None = None
     reference: str | None = Field(None, description="ID")
-    type: Type2 | None = None
+    # The API keeps adding types the generated spec does not know; keep the
+    # known ones typed and pass anything else through as a plain string
+    # instead of failing the whole page.
+    type: Type2 | str | None = None
+
+    @field_validator("type", mode="before")
+    @classmethod
+    def _coerce_known_type(cls, value: object) -> object:
+        """Map known API strings onto the enum; leave unknown ones as strings."""
+        if isinstance(value, str):
+            try:
+                return Type2(value)
+            except ValueError:
+                return value
+        return value
 
 
 class Instrument(BaseModel):

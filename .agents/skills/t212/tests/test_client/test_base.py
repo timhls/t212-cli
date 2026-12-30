@@ -645,6 +645,43 @@ def test_cursor_from_next_page_path_extracts_cursor() -> None:
     assert _cursor_from_next_page_path("/api/v0/equity/history/orders?limit=50") is None
 
 
+def test_iter_all_transactions_forwards_time_from_next_page_path(
+    client: Trading212Client,
+) -> None:
+    """The transactions endpoint needs ``time`` alongside ``cursor``.
+
+    Live API (2026-12): ``nextPagePath`` is
+    ``.../transactions?limit=50&cursor=<id>&time=<iso>``; dropping ``time``
+    yields ``400 Bad Request``.
+    """
+    page2 = {"items": [], "nextPagePath": None}
+    page1 = {
+        "items": [
+            {
+                "type": "INTEREST_ON_FREE_CASH",
+                "amount": 0.1,
+                "dateTime": "2026-12-30T02:00:00Z",
+            }
+        ],
+        "nextPagePath": (
+            "/api/v0/equity/history/transactions"
+            "?limit=50&cursor=abc&time=2026-12-30T02:00:00.000Z"
+        ),
+    }
+    with patch.object(
+        client, "_get", side_effect=[_mock_response(page1), _mock_response(page2)]
+    ) as mock_get:
+        items = list(client.iter_all_transactions())
+
+    assert len(items) == 1
+    assert items[0].type == "INTEREST_ON_FREE_CASH"
+    assert mock_get.call_count == 2
+    args, kwargs = mock_get.call_args
+    params = kwargs["params"] if "params" in kwargs else args[1]
+    assert params["cursor"] == "abc"
+    assert params["time"] == "2026-12-30T02:00:00.000Z"
+
+
 def test_iter_all_orders_paginates_via_next_page_path(
     client: Trading212Client,
 ) -> None:
@@ -872,3 +909,28 @@ def test_get_raises_after_max_retries(client: Trading212Client) -> None:
     with patch.object(client.client, "get", side_effect=[rate_limited]):
         with pytest.raises(Exception):
             client.get_account_summary()
+
+
+def test_get_without_rate_limit_headers_waits_out_the_window(
+    client: Trading212Client,
+) -> None:
+    """A 429 without Retry-After / x-ratelimit-reset must wait ~35 s, not 5 s.
+
+    Live API (2026-12): the exports endpoint allows ~1 req/min and sends no
+    headers. With the old 5 s backoff every retry landed inside the same
+    window and the call failed after 25 s.
+    """
+    ok_response = _mock_response({"ok": True})
+    rate_limited = MagicMock()
+    rate_limited.status_code = 429
+    rate_limited.headers = {}
+    rate_limited.raise_for_status = MagicMock()
+
+    with (
+        patch.object(client.client, "get", side_effect=[rate_limited, ok_response]),
+        patch("t212_cli.client.base.time.sleep") as mock_sleep,
+    ):
+        client.get_account_summary()
+
+    waits = [call.args[0] for call in mock_sleep.call_args_list]
+    assert waits and all(w >= 35.0 for w in waits)

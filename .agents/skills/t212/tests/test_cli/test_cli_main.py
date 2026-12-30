@@ -302,15 +302,27 @@ def test_history_exports_request_with_wait(
     mock_env: None,
     mock_client: MagicMock,
 ) -> None:
-    """--wait polls and prints downloadLink."""
+    """--wait polls and prints downloadLink.
+
+    Regression: the finished report carries AwareDatetime fields; a plain
+    ``model_dump`` used to raise "Object of type datetime is not JSON
+    serializable" here.
+    """
     mock_enqueued = MagicMock()
     mock_enqueued.reportId = 42
     mock_client.request_historical_export.return_value = mock_enqueued
 
-    mock_finished = MagicMock()
-    mock_finished.model_dump_json.return_value = '{"status": "Finished"}'
-    mock_finished.downloadLink = "https://example.com/r.csv"
-    mock_client.wait_for_report.return_value = mock_finished
+    from datetime import UTC, datetime
+
+    from t212_cli.models import ReportResponse, Status2
+
+    mock_client.wait_for_report.return_value = ReportResponse(
+        reportId=42,
+        status=Status2.Finished,
+        downloadLink="https://example.com/r.csv",
+        timeFrom=datetime(2024, 1, 1, tzinfo=UTC),
+        timeTo=datetime(2024, 12, 31, 23, 59, 59, tzinfo=UTC),
+    )
 
     result = runner.invoke(
         app,
@@ -324,8 +336,10 @@ def test_history_exports_request_with_wait(
         ],
     )
     assert result.exit_code == 0
+    assert "Error" not in result.stdout
     mock_client.wait_for_report.assert_called_once_with(42, timeout=300.0)
     assert "https://example.com/r.csv" in result.stdout
+    assert "2024-01-01" in result.stdout
 
 
 def test_history_exports_request_error(

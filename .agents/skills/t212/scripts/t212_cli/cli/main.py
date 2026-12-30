@@ -8,6 +8,7 @@ from rich.console import Console
 from t212_cli.cli.cards import app as cards_app
 from t212_cli.cli.tax import app as tax_app
 from t212_cli.client.base import Trading212Client
+from t212_cli.client.history_cache import ALL_ENDPOINTS, Endpoint, fetch_history
 from t212_cli.models import (
     DuplicateBucketRequest,
     LimitRequest,
@@ -70,7 +71,7 @@ def get_client() -> Trading212Client:
 def pretty_print(model: Any) -> None:
     if isinstance(model, list):
         console.print_json(
-            json.dumps([m.model_dump(exclude_none=True) for m in model], default=str)
+            json.dumps([m.model_dump(mode="json", exclude_none=True) for m in model])
         )
     else:
         console.print_json(model.model_dump_json(exclude_none=True))
@@ -142,6 +143,102 @@ def history_transactions(
 
 history_exports_app = typer.Typer(help="Manage asynchronous CSV reports")
 history_app.add_typer(history_exports_app, name="exports")
+
+
+@history_app.command("fetch-all")
+def history_fetch_all(
+    full: bool = typer.Option(
+        False, "--full", help="Ignore the cache and rebuild it from scratch."
+    ),
+    skip_exports: bool = typer.Option(
+        False, "--skip-exports", help="Do not download the per-year CSV reports."
+    ),
+    only: Optional[str] = typer.Option(
+        None,
+        "--only",
+        help="Comma-separated subset of: orders,transactions,dividends,exports.",
+    ),
+    poll_timeout: float = typer.Option(
+        600.0, "--poll-timeout", help="Seconds to wait for each CSV report."
+    ),
+) -> None:
+    """Backfill the full account history into the local .t212-cache/ store.
+
+    Respects the API rate limits (6 req/min on history endpoints), so a cold
+    run takes a while. Re-runs fetch only what is newer than the cached
+    checkpoint. The cache holds private financial data and is git-ignored.
+    """
+    from rich.progress import Progress, TextColumn, TimeElapsedColumn
+    from rich.table import Table
+
+    selected: tuple[Endpoint, ...] = ALL_ENDPOINTS
+    include_exports = not skip_exports
+    if only:
+        wanted = [s.strip() for s in only.split(",") if s.strip()]
+        valid = set(ALL_ENDPOINTS) | {"exports"}
+        unknown = [w for w in wanted if w not in valid]
+        if unknown:
+            console.print(
+                f"[red]Error: unknown --only value(s): {', '.join(unknown)}[/red]"
+            )
+            raise typer.Exit(code=1)
+        selected = tuple(e for e in ALL_ENDPOINTS if e in wanted)
+        include_exports = "exports" in wanted
+
+    client = get_client()
+    try:
+        with Progress(
+            TextColumn("[bold blue]{task.description}"),
+            TextColumn("[green]{task.fields[pages]} pages"),
+            TextColumn("[green]{task.completed} new items"),
+            TimeElapsedColumn(),
+            console=console,
+        ) as progress:
+            tasks: dict[str, Any] = {}
+
+            def on_progress(endpoint: str, pages: int, items: int) -> None:
+                task = tasks.get(endpoint)
+                if task is None:
+                    task = progress.add_task(
+                        f"history/{endpoint}", total=None, pages=pages
+                    )
+                    tasks[endpoint] = task
+                progress.update(task, completed=items, pages=pages)
+
+            result = fetch_history(
+                client,
+                endpoints=selected,
+                include_exports=include_exports,
+                full=full,
+                poll_timeout=poll_timeout,
+                on_progress=on_progress,
+            )
+    except Exception as e:
+        console.print(f"[red]Error: {e}[/red]")
+        raise typer.Exit(code=1) from e
+
+    table = Table(title=f"T212 history cache — {result.cache_dir}")
+    table.add_column("endpoint")
+    table.add_column("new", justify="right")
+    table.add_column("skipped", justify="right")
+    table.add_column("total", justify="right")
+    table.add_column("oldest")
+    table.add_column("newest")
+    for name, stats in result.endpoints.items():
+        table.add_row(
+            name,
+            str(stats.fetched),
+            str(stats.skipped),
+            str(stats.total),
+            stats.oldest[:19] if stats.oldest else "—",
+            stats.newest[:19] if stats.newest else "—",
+        )
+    console.print(table)
+    if result.exports:
+        console.print("[bold]CSV exports:[/bold]")
+        for path in result.exports:
+            console.print(f"  {path}  ({path.stat().st_size:,} bytes)")
+    console.print(f"[dim]base URL: {result.base_url}[/dim]")
 
 
 @history_exports_app.command("list")

@@ -37,7 +37,11 @@ _HISTORY_LIMIT_MIN = 1
 _MAX_PAGINATION_PAGES = 10_000
 # 429 rate-limit retry behaviour (spec: per-account limits on every endpoint)
 _RATE_LIMIT_MAX_RETRIES = 5
-_RATE_LIMIT_INITIAL_BACKOFF = 5.0
+# The live API (2026-12) sends no Retry-After / x-ratelimit-reset headers on
+# the history endpoints; their windows are 6 req/min (orders, dividends,
+# transactions) and ~1 req/min (exports). Without a header the backoff must
+# clear the slowest window, or every retry lands inside the same 429.
+_RATE_LIMIT_INITIAL_BACKOFF = 35.0
 _RATE_LIMIT_MAX_BACKOFF = 60.0
 
 
@@ -67,6 +71,19 @@ def _cursor_from_next_page_path(next_page_path: str) -> Optional[str]:
     parsed = urllib.parse.urlparse(next_page_path)
     query = urllib.parse.parse_qs(parsed.query)
     values = query.get("cursor")
+    return values[0] if values else None
+
+
+def _time_from_next_page_path(next_page_path: str) -> Optional[str]:
+    """Extract the ``time`` query param from a ``nextPagePath`` value.
+
+    The transactions endpoint paginates with *both* ``cursor`` and ``time``
+    (the timestamp of the last item). Dropping ``time`` and sending the
+    cursor alone is rejected with ``400 Bad Request``.
+    """
+    parsed = urllib.parse.urlparse(next_page_path)
+    query = urllib.parse.parse_qs(parsed.query)
+    values = query.get("time")
     return values[0] if values else None
 
 
@@ -210,7 +227,8 @@ class Trading212Client:
     ) -> EnqueuedReportResponse:
         return EnqueuedReportResponse(
             **self._post(
-                "/equity/history/exports", request.model_dump(exclude_none=True)
+                "/equity/history/exports",
+                request.model_dump(mode="json", exclude_none=True),
             ).json()
         )
 
@@ -320,7 +338,10 @@ class Trading212Client:
             if not page.nextPagePath:
                 return
             cursor = _cursor_from_next_page_path(page.nextPagePath)
-            if cursor is None:
+            next_time = _time_from_next_page_path(page.nextPagePath)
+            if next_time:
+                time = next_time
+            if cursor is None and next_time is None:
                 return
 
     # 2c. Report polling helper implementing the async workflow.
@@ -329,7 +350,7 @@ class Trading212Client:
         report_id: int,
         *,
         timeout: float = 300.0,
-        poll_interval: float = 10.0,
+        poll_interval: float = 31.0,
     ) -> ReportResponse:
         """Poll ``GET /equity/history/exports`` until ``report_id`` reaches a terminal state.
 
@@ -339,7 +360,8 @@ class Trading212Client:
         ``downloadLink`` is populated). Other terminal statuses
         (``Canceled``, ``Failed``) raise ``RuntimeError``. Raises
         ``TimeoutError`` if no terminal state is reached within ``timeout``
-        seconds.
+        seconds. The default interval of 31 s stays under the exports
+        endpoint's 1 req/min limit; polling faster just earns a 429.
         """
         deadline = time.monotonic() + timeout
         while True:
@@ -414,28 +436,32 @@ class Trading212Client:
     def place_limit_order(self, request: LimitRequest) -> Order:
         return Order(
             **self._post(
-                "/equity/orders/limit", request.model_dump(exclude_none=True)
+                "/equity/orders/limit",
+                request.model_dump(mode="json", exclude_none=True),
             ).json()
         )
 
     def place_market_order(self, request: MarketRequest) -> Order:
         return Order(
             **self._post(
-                "/equity/orders/market", request.model_dump(exclude_none=True)
+                "/equity/orders/market",
+                request.model_dump(mode="json", exclude_none=True),
             ).json()
         )
 
     def place_stop_order(self, request: StopRequest) -> Order:
         return Order(
             **self._post(
-                "/equity/orders/stop", request.model_dump(exclude_none=True)
+                "/equity/orders/stop",
+                request.model_dump(mode="json", exclude_none=True),
             ).json()
         )
 
     def place_stop_limit_order(self, request: StopLimitRequest) -> Order:
         return Order(
             **self._post(
-                "/equity/orders/stop_limit", request.model_dump(exclude_none=True)
+                "/equity/orders/stop_limit",
+                request.model_dump(mode="json", exclude_none=True),
             ).json()
         )
 
@@ -455,7 +481,9 @@ class Trading212Client:
         self, request: PieRequest
     ) -> AccountBucketInstrumentsDetailedResponse:
         return AccountBucketInstrumentsDetailedResponse(
-            **self._post("/equity/pies", request.model_dump(exclude_none=True)).json()
+            **self._post(
+                "/equity/pies", request.model_dump(mode="json", exclude_none=True)
+            ).json()
         )
 
     def delete_pie(self, pie_id: int) -> None:
@@ -471,7 +499,8 @@ class Trading212Client:
     ) -> AccountBucketInstrumentsDetailedResponse:
         return AccountBucketInstrumentsDetailedResponse(
             **self._post(
-                f"/equity/pies/{pie_id}", request.model_dump(exclude_none=True)
+                f"/equity/pies/{pie_id}",
+                request.model_dump(mode="json", exclude_none=True),
             ).json()
         )
 
@@ -481,7 +510,7 @@ class Trading212Client:
         return AccountBucketInstrumentsDetailedResponse(
             **self._post(
                 f"/equity/pies/{pie_id}/duplicate",
-                request.model_dump(exclude_none=True),
+                request.model_dump(mode="json", exclude_none=True),
             ).json()
         )
 

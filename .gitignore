@@ -7,6 +7,9 @@
 # opencode local artifacts
 .opencode/
 
+# t212 local history cache (private financial data, never commit)
+.t212-cache/
+
 # Playwright CLI artifacts
 .playwright-cli/
 

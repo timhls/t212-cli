@@ -137,6 +137,35 @@ uv run t212 cards transactions --from 2025-01-01 --to 2025-12-31 --cookie-file /
 # --tz (default Europe/Berlin) defines the calendar-day boundaries of --from/--to
 ```
 
+### Full history cache (local, git-ignored)
+
+`fetch-all` backfills the entire account history into `.t212-cache/` (repo
+root; override with `T212_CACHE_DIR`). It is the base for FIFO/tax work
+because the history endpoints are cursor-paginated at **6 req/min** — a cold
+run takes 30–60 min, every later run only what is new (seconds).
+
+```bash
+# Everything: orders/fills, transactions, dividends + one CSV export per year
+uv run t212 history fetch-all
+
+# Just the paginated endpoints, skip the CSV reports
+uv run t212 history fetch-all --skip-exports
+
+# Rebuild from scratch (also required after switching demo <-> live)
+uv run t212 history fetch-all --full
+```
+
+- Layout: `manifest.json` (checkpoint + `baseUrl`), `orders.jsonl`,
+  `transactions.jsonl`, `dividends.jsonl` (one raw API item per line,
+  newest first), `exports/export_<year>.csv`. Read with
+  `t212_cli.client.history_cache.read_jsonl(path)`.
+- Incremental: a run stops at the first run of already-cached items and
+  prepends only newer ones. The CSV for the **current** year is re-downloaded
+  on every run; earlier years are kept.
+- The cache mixes demo/live only on purpose: a `baseUrl` change raises and
+  asks for `--full`.
+- **Private financial data** — never commit, never paste into tickets/logs.
+
 ### Metadata
 
 ```bash
